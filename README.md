@@ -7,8 +7,8 @@
 - Something broken? [Open an issue](https://github.com/folio-browser/android/issues)
 
 ## Good to know
-- It cannot update itself yet. New versions come from this page or the website; install them over the old one and your tabs stay.
-- It does not sync with Folio on your computer yet.
+- From 0.2b on, Folio updates itself: it finds the new version, downloads it, and Android asks you to tap Update. Coming from 0.1b? Install 0.2b over it once by hand; your tabs stay.
+- Folio Sync: scan the QR code from Folio on your computer (Settings > Folio Sync) to share spaces, essentials and bookmarks, end-to-end encrypted.
 
 ## Source
 Everything Folio changes, on top of the official Firefox 162.0.1 source:
@@ -16,7 +16,7 @@ Everything Folio changes, on top of the official Firefox 162.0.1 source:
 | File | What it is |
 | --- | --- |
 | `folio-android.patch` | changes to Mozilla's Android files |
-| `folio-android-new-files.tar.gz` | files Folio adds or replaces there (look, sidebar, Zen, site colors, uBlock Origin) |
+| `folio-android-new-files.tar.gz` | files Folio adds or replaces there (look, sidebar, spaces, folders, sync, downloads, music, Zen, site colors, uBlock Origin) |
 | `folio-engine.patch`, `folio-engine-new-files.tar.gz` | Folio's changes to the Firefox engine, shared with the desktop version. Made against 161; one small part needs fixing by hand on 162. |
 | `mozconfig` | build options (add your own Android SDK and NDK paths) |
 

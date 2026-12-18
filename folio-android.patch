@@ -8,7 +8,7 @@
 +    // Folio: normal tabs are the CURRENT space's tabs (private tabs are not in spaces).
 +    return tabs.filter {
 +        it.content.private == private &&
-+            (private || mozilla.components.browser.state.folio.FolioSpaceFilter.inCurrentSpace(it.contextId))
++            (private || mozilla.components.browser.state.folio.FolioSpaceFilter.inCurrentSpace(it.id, it.contextId))
 +    }
  }
  
@@ -106,6 +106,43 @@
              modifier =
                  modifier
                      .clearAndSetSemantics {
+--- a/mobile/android/fenix/app/build.gradle
++++ b/mobile/android/fenix/app/build.gradle
+@@ -48,7 +48,8 @@
+             arg("room.schemaLocation", "$projectDir/schemas".toString())
+         }
+ 
+-        applicationId "org.mozilla"
++        // Folio for Android (2026-12-17): its own app id, io.github.folio (nightly type = the Folio build).
++        applicationId "io.github"
+         minSdk config.minSdkVersion
+         targetSdk config.targetSdkVersion
+         versionCode 1
+@@ -116,9 +117,9 @@
+             pseudoLocalesEnabled = true
+         }
+         nightly releaseTemplate >> {
+-            applicationIdSuffix ".fenix"
++            applicationIdSuffix ".folio"
+             buildConfigField "boolean", "USE_RELEASE_VERSIONING", "true"
+-            def deepLinkSchemeValue = "fenix-nightly"
++            def deepLinkSchemeValue = "folio"
+             buildConfigField "String", "DEEP_LINK_SCHEME", "\"$deepLinkSchemeValue\""
+             manifestPlaceholders.putAll([
+                     "deepLinkScheme": deepLinkSchemeValue
+@@ -315,6 +316,12 @@
+                 // channels that never shipped a Fennec build.
+                 def abi = output.filters.find { it.filterType == FilterConfiguration.FilterType.ABI }?.identifier ?: "universal"
+                 def versionCodeOverride = Config.generateFennecVersionCode(abi)
++                // Folio (2026-12-18): the engine's code stays the same while only Folio changes, so add Folio's own version
++                // (FOLIO_VERSION "0.2b" -> 200, "0.2.1b" -> 201, "1.0b" -> 10000): every Folio release is a higher versionCode,
++                // which Android's updater needs. Base stays 2016202634 (0.1b) so this never goes below what users have.
++                def folioKt = file("src/main/java/org/mozilla/fenix/folio/FolioUpdated.kt").text
++                def fv = (folioKt =~ /FOLIO_VERSION = "v?([0-9.]+)b?"/)[0][1].tokenize('.').collect { it as int }
++                versionCodeOverride = 2016202634 + fv[0] * 10000 + fv[1] * 100 + (fv.size() > 2 ? fv[2] : 0)
+                 project.logger.debug("versionCode for $abi = $versionCodeOverride")
+                 output.versionName.set(versionName)
+                 output.versionCode.set(versionCodeOverride)
 --- a/mobile/android/fenix/app/src/main/AndroidManifest.xml
 +++ b/mobile/android/fenix/app/src/main/AndroidManifest.xml
 @@ -110,6 +110,23 @@
@@ -132,6 +169,44 @@
          <activity-alias
              android:name="${applicationId}.AlternativeApp"
              android:enabled="false"
+@@ -514,6 +531,12 @@
+         </activity>
+ 
+         <activity
++            android:name=".folio.FolioWelcomeActivity"
++            android:exported="false"
++            android:theme="@style/NormalTheme"
++            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout" />
++
++        <activity
+             android:name=".HomeActivity"
+             android:theme="@style/SplashScreenThemeBase"
+             android:exported="true"
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/DownloadUtils.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/DownloadUtils.kt
+@@ -31,10 +31,20 @@
+                 appStore.dispatch(AppAction.DownloadAction.CannotOpenFile(downloadState = downloadState))
+             }
+         } else {
++            // Folio: desktop's notices, not Firefox's download bar (folio-sidebar.js watchDownloads)
++            val name = downloadState.fileName ?: "file"
+             if (downloadJobStatus == Status.FAILED) {
+-                appStore.dispatch(AppAction.DownloadAction.DownloadFailed(downloadState.fileName))
++                org.mozilla.fenix.folio.FolioToast.show("Download failed: $name", "Downloads", 5000) {
++                    org.mozilla.fenix.folio.FolioDownloads.open()
++                }
+             } else {
+-                appStore.dispatch(AppAction.DownloadAction.DownloadCompleted(downloadState))
++                org.mozilla.fenix.folio.FolioToast.show("Downloaded $name", "Open", 5000) {
++                    downloadFileUtils.openFile(
++                        fileName = downloadState.fileName,
++                        directoryPath = downloadState.directoryPath,
++                        contentType = downloadState.contentType,
++                    )
++                }
+             }
+ 
+             browserToolbars.forEach { it.expand() }
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/Core.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/Core.kt
 @@ -269,6 +269,16 @@
@@ -156,7 +231,7 @@
                  TabGroupMiddleware(tabGroupRepository = tabGroupRepository, scope = applicationScope),
                  PictureInPictureMiddleware(),
 +                // Folio: new normal tabs open in the current space (its container)
-+                org.mozilla.fenix.folio.FolioSpacesMiddleware(),
++                org.mozilla.fenix.folio.FolioSpacesMiddleware(context),
              )
  
 +        // Folio: the saved spaces + the current one, before any tab is shown
@@ -426,7 +501,7 @@
                  isShortcut && this is ActionButtonRes -> copy(onLongClick = buildShortcutLongPressMenu(source))
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/toolbar/gestures/ToolbarHorizontalGesturesHandler.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/toolbar/gestures/ToolbarHorizontalGesturesHandler.kt
-@@ -76,6 +76,32 @@
+@@ -76,6 +76,30 @@
  
      private var gestureDirection = GestureDirection.LEFT_TO_RIGHT
  
@@ -441,11 +516,9 @@
 +        val forward = (gestureDirection == GestureDirection.RIGHT_TO_LEFT) == isLtr
 +        val target = org.mozilla.fenix.folio.FolioSpaces.neighbour(if (forward) 1 else -1)
 +        folioTargetSpace = target
-+        val ctx = target.contextId
-+        val prefix = mozilla.components.browser.state.folio.FolioSpaceFilter.PREFIX
 +        val tab = store.state.tabs
 +            .filter { !it.content.private }
-+            .filter { t -> if (ctx != null) t.contextId == ctx else (t.contextId == null || !t.contextId!!.startsWith(prefix)) }
++            .filter { t -> target.has(t.id, t.contextId) }
 +            .maxByOrNull { it.lastAccess }
 +        return if (tab != null) Destination.Tab(tab) else Destination.None
 +    }
@@ -459,7 +532,7 @@
      override fun onSwipeStarted(start: PointF, next: PointF): Boolean {
          val dx = next.x - start.x
          val dy = next.y - start.y
-@@ -168,6 +194,14 @@
+@@ -168,6 +192,14 @@
          val destination = getDestination()
          if (destination is Destination.Tab && isGestureComplete(velocityX)) {
              animateToNextTab(destination.tab)
@@ -474,7 +547,7 @@
          } else {
              animateCanceledGesture(velocityX)
          }
-@@ -177,6 +211,7 @@
+@@ -177,6 +209,7 @@
      private fun getDestination(): Destination {
          val isLtr = activity.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_LTR
          val currentTab = store.state.selectedTab ?: return Destination.None
@@ -482,7 +555,7 @@
          val tabs =
              store.state.getNormalOrPrivateTabs(currentTab.content.private).filter {
                  it.isActive(maxActiveTime)
-@@ -279,6 +314,7 @@
+@@ -279,6 +312,7 @@
              .apply {
                  doOnEnd {
                      contentLayout.translationX = 0f
@@ -519,6 +592,155 @@
 +private fun BaseBrowserFragment.folioBarless() =
 +    this is org.mozilla.fenix.browser.BrowserFragment &&
 +        org.mozilla.fenix.folio.FolioLooks.look.value.layout == org.mozilla.fenix.folio.FolioLayout.VERTICAL
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
+@@ -223,6 +223,7 @@
+ open class HomeActivity : LocaleAwareAppCompatActivity(), NavHostActivity, CrashActionDispatcher {
+     @VisibleForTesting internal lateinit var binding: ActivityHomeBinding
+     lateinit var themeManager: ThemeManager
++    private var folioTour = false // handed over to the tour in onCreate: nothing else was set up
+     lateinit var browsingModeManager: BrowsingModeManager
+ 
+     private var isVisuallyComplete = false
+@@ -495,6 +496,14 @@
+ 
+     @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod")
+     final override fun onCreate(savedInstanceState: Bundle?) {
++        // Folio: first launch = the tour, in its own screen, before anything here loads (desktop's own window)
++        if (org.mozilla.fenix.folio.FolioWelcomeActivity.takeOver(this)) {
++            folioTour = true
++            setTheme(R.style.NormalTheme)
++            super.onCreate(null)
++            finish()
++            return
++        }
+         // DO NOT MOVE ANYTHING ABOVE THIS getProfilerTime CALL.
+         val startTimeProfiler = components.core.engine.profiler?.getProfilerTime()
+ 
+@@ -514,6 +523,7 @@
+         // `setupTheme` (or installSplashScreen). It must also be run before
+         // the `setContent` starts attaching fragments.
+         EdgeToEdgeFragmentLifecycleCallbacks.register(supportFragmentManager, window)
++        supportFragmentManager.registerFragmentLifecycleCallbacks(org.mozilla.fenix.folio.FolioPlainSettings, true) // no description lines
+ 
+         // Checks if Activity is currently in PiP mode if launched from external intents, then exits it
+         checkAndExitPiP()
+@@ -605,6 +615,55 @@
+         }
+ 
+         setContentView(binding.root)
++        // Folio: see-through like desktop. On the new tab page the window shows the phone's own wallpaper behind it; every
++        // other screen gets the theme's normal background (settings pages have none of their own).
++        val look = org.mozilla.fenix.folio.FolioLooks.load(this)
++        navHost.navController.addOnDestinationChangedListener { nav, destination, _ ->
++            if (destination is androidx.navigation.FloatingWindow) return@addOnDestinationChangedListener
++            org.mozilla.fenix.folio.FolioPlace.destination.value = destination.id
++            org.mozilla.fenix.folio.FolioSidebarState.open.value = false // a link from another app opens under it
++            org.mozilla.fenix.folio.FolioSettingsState.arrivedAt(nav.currentBackStackEntry?.id)
++            if (look.seeThrough) {
++                val glass = destination.id == R.id.homeFragment || destination.id == R.id.startupFragment
++                val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowBackground))
++                val normal = attrs.getDrawable(0)
++                attrs.recycle()
++                if (glass) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
++                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
++                window.setBackgroundDrawable(
++                    if (glass) android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT) else normal,
++                )
++            }
++        }
++        // Folio: desktop's sidebar, settings and tour, over every screen. They live beside the content view, not in it:
++        // that one is pushed down by the status bar on some screens, which left Settings sitting too low over websites.
++        (window.decorView as android.view.ViewGroup).addView(
++            androidx.compose.ui.platform.ComposeView(this).apply {
++                id = View.generateViewId() // never the id of the layer before a restart
++                // When this screen restarts (private mode, light/dark) Android gives the same outer window to the new one
++                // and only clears the content view out of it. A layer left in there composes twice and crashes.
++                val layer = this
++                org.mozilla.fenix.folio.FolioSyncScan.overlay = this // hidden while the QR camera is open: it sits on top
++                lifecycle.addObserver(
++                    object : androidx.lifecycle.DefaultLifecycleObserver {
++                        override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
++                            (layer.parent as? android.view.ViewGroup)?.removeView(layer)
++                        }
++                    },
++                )
++                setContent {
++                    org.mozilla.fenix.theme.FirefoxTheme {
++                        org.mozilla.fenix.folio.FolioSidebarHost(this@HomeActivity)
++                        org.mozilla.fenix.folio.FolioSettingsHost(this@HomeActivity) // desktop's settings page
++                        org.mozilla.fenix.folio.FolioUndoHost() // desktop's toast with Undo
++                    }
++                }
++            },
++            android.widget.FrameLayout.LayoutParams(
++                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
++                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
++            ),
++        )
+         ProfilerMarkers.addListenerForOnGlobalLayout(components.core.engine, this, binding.root)
+ 
+         privateNotificationObserver =
+@@ -843,6 +902,7 @@
+         grantResults: IntArray,
+     ) {
+         when (requestCode) {
++            org.mozilla.fenix.folio.FolioSyncScan.REQUEST_CODE -> org.mozilla.fenix.folio.FolioSyncScan.onPermission(this, grantResults)
+             REQUEST_CODE_CAMERA_PERMISSIONS -> {
+                 if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_DENIED) {
+                     // if denied, do not relaunch QR Scanner
+@@ -858,6 +918,13 @@
+     @CallSuper
+     override fun onResume() {
+         super.onResume()
++        if (!browsingModeManager.mode.isPrivate) org.mozilla.fenix.folio.FolioUpdated.check(this)
++        if (!browsingModeManager.mode.isPrivate) org.mozilla.fenix.folio.FolioUpdater.check(this)  // Folio: updates itself from GitHub releases
++        org.mozilla.fenix.folio.FolioPages.update(this) // a new wallpaper, or see-through turned on or off
++        org.mozilla.fenix.folio.FolioSync.start(this) // Folio Sync: now and every 2 min while open
++        org.mozilla.fenix.folio.FolioMusic.resume(this) // background music: plays only while Folio is on screen
++        org.mozilla.fenix.folio.FolioSleep.start(this) // sleeping tabs, every minute (desktop's hibernation)
++        org.mozilla.fenix.folio.FolioCopyWatch.start(this) // "Copied link!" for any link copied in Folio
+ 
+         // Diagnostic breadcrumb for "Display already aquired" crash:
+         // https://github.com/mozilla-mobile/android-components/issues/7960
+@@ -976,6 +1043,9 @@
+     }
+ 
+     final override fun onPause() {
++        org.mozilla.fenix.folio.FolioSync.pause()
++        org.mozilla.fenix.folio.FolioMusic.pause()
++        org.mozilla.fenix.folio.FolioCopyWatch.stop()
+         // We should return to the browser if there were normal tabs when we left the app
+         components.settings.shouldReturnToBrowser =
+             components.core.store.state.getNormalOrPrivateTabs(private = false).isNotEmpty()
+@@ -1017,6 +1087,7 @@
+ 
+     @CallSuper
+     override fun onDestroy() {
++        if (folioTour) { super.onDestroy(); return }
+         val startTimeProfiler = components.core.engine.profiler?.getProfilerTime()
+ 
+         super.onDestroy()
+@@ -1072,6 +1143,7 @@
+ 
+     /** Handles intents received when the activity is open. */
+     final override fun onNewIntent(intent: Intent) {
++        org.mozilla.fenix.folio.FolioSettingsState.open.value = false // a link from another app must not open behind Settings
+         super.onNewIntent(intent)
+         handleNewIntent(intent)
+         startupPathProvider.onIntentReceived(intent)
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/HomeFragment.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/HomeFragment.kt
+@@ -1493,7 +1493,8 @@
+     }
+ 
+     private fun initPrivacyReportFeature(view: View) {
+-        if (requireComponents.settings.showPrivacyReportFeature) {
++        // Folio: always count, the new tab's "Folio blocked N trackers" line reads it (Firefox gates it on an experiment)
++        run {
+             trackersBlockedFeature.set(
+                 feature =
+                     TrackersBlockedFeature(
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/toolbar/BrowserToolbarMiddleware.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/toolbar/BrowserToolbarMiddleware.kt
 @@ -209,6 +209,8 @@
@@ -643,12 +865,82 @@
      }
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ui/Homepage.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ui/Homepage.kt
-@@ -141,6 +141,14 @@
+@@ -8,6 +8,8 @@
+ import androidx.compose.foundation.gestures.awaitEachGesture
+ import androidx.compose.foundation.gestures.awaitFirstDown
+ import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.offset
++import androidx.compose.foundation.gestures.detectTapGestures
+ import androidx.compose.foundation.layout.BoxWithConstraints
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.ColumnScope
+@@ -21,6 +23,7 @@
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Surface
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.collectAsState
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.ReadOnlyComposable
+ import androidx.compose.runtime.getValue
+@@ -49,6 +52,7 @@
+ import mozilla.components.compose.base.modifier.thenConditional
+ import mozilla.components.compose.base.theme.Theme
+ import mozilla.components.feature.top.sites.TopSite
++import org.mozilla.fenix.ext.components
+ import mozilla.components.support.ktx.android.net.hostWithoutCommonPrefixes
+ import mozilla.components.ui.icons.R as iconsR
+ import mozilla.telemetry.glean.private.NoExtras
+@@ -141,6 +145,59 @@
      var shortcutsDialogState by remember { mutableStateOf<DialogState>(DialogState.Closed) }
  
      BoxWithConstraints(modifier = modifier.fillMaxSize()) {
 +        val folioScreenHeight = maxHeight
++        // Folio: hold the empty page for desktop's new tab menu (Change wallpaper / Customize)
++        var folioMenu by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
++        val folioContext = androidx.compose.ui.platform.LocalContext.current
++        val folioWide = maxWidth > maxHeight
 +        // Folio: kind line + what Folio blocked, at the bottom like desktop Folio's new tab (2026-12-17)
++        folioMenu?.let { at ->
++            val d = androidx.compose.ui.platform.LocalDensity.current
++            Box(Modifier.offset(with(d) { at.x.toDp() }, with(d) { at.y.toDp() })) {
++                androidx.compose.material3.DropdownMenu(expanded = true, onDismissRequest = { folioMenu = null }) {
++                    androidx.compose.material3.DropdownMenuItem(
++                        text = { androidx.compose.material3.Text("Change wallpaper…") },
++                        onClick = {
++                            folioMenu = null
++                            // Folio on Android shows the phone's own wallpaper (see-through): change it with Android's picker
++                            runCatching {
++                                folioContext.startActivity(
++                                    android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SET_WALLPAPER), "Change wallpaper"),
++                                )
++                            }
++                        },
++                    )
++                    androidx.compose.material3.DropdownMenuItem(
++                        text = { androidx.compose.material3.Text("Customize…") },
++                        onClick = {
++                            folioMenu = null
++                            org.mozilla.fenix.folio.FolioNewTab.panel.value = true
++                        },
++                    )
++                }
++            }
++        }
++        // desktop's Customize panel for the new tab
++        // desktop's "Open a website instead": the new tab becomes that page
++        val ntHost = androidx.compose.ui.platform.LocalContext.current
++        LaunchedEffect(Unit) {
++            org.mozilla.fenix.folio.FolioNewTab.load(ntHost)
++            val own = org.mozilla.fenix.folio.FolioNewTab.ownPage()
++            val act = ntHost as? org.mozilla.fenix.HomeActivity
++            if (own != null && act != null) {
++                @Suppress("DEPRECATION")
++                act.openToBrowserAndLoad(searchTermOrURL = own, newTab = act.components.core.store.state.selectedTabId == null,
++                    from = org.mozilla.fenix.BrowserDirection.FromHome)
++            }
++        }
++        val ntPanel by org.mozilla.fenix.folio.FolioNewTab.panel.collectAsState()
++        if (ntPanel) org.mozilla.fenix.folio.FolioCustomizePanel(onClose = { org.mozilla.fenix.folio.FolioNewTab.panel.value = false })
 +        if (state is HomepageState.Normal && !state.isSearchInProgress) {
 +            FolioHomeFooter(
 +                trackersBlocked = state.trackersBlockedCount,
@@ -658,7 +950,19 @@
          Column(
              modifier =
                  Modifier.fillMaxSize()
-@@ -170,10 +178,12 @@
+@@ -148,6 +205,11 @@
+                         testTagsAsResourceId = true
+                         testTag = HOMEPAGE
+                     }
++                    .pointerInput(state is HomepageState.Normal && !state.isSearchInProgress) {
++                        if (state is HomepageState.Normal && !state.isSearchInProgress) {
++                            detectTapGestures(onLongPress = { folioMenu = it })
++                        }
++                    }
+                     .pointerInput(state.isSearchInProgress) {
+                         if (state.isSearchInProgress) {
+                             awaitEachGesture {
+@@ -170,10 +232,12 @@
  
              HomepageHeader(
                  browsingMode = state.browsingMode,
@@ -668,11 +972,11 @@
                  browsingModeChanged = browsingModeChanged,
                  onStoriesTapped = { interactor.onDiscoverMoreClicked() },
 +                // Folio: the F and the clock sit in the middle of the screen; the buttons stay at the top
-+                logoTopSpace = if (state is HomepageState.Normal) folioScreenHeight * 0.2f else androidx.compose.ui.unit.Dp(0f),
++                logoTopSpace = if (state is HomepageState.Normal) folioScreenHeight * (if (folioWide) 0.08f else 0.2f) else androidx.compose.ui.unit.Dp(0f),
              )
  
              if (state.firstFrameDrawn) {
-@@ -248,7 +258,7 @@
+@@ -248,7 +312,7 @@
                                  }
                              }
  
@@ -681,7 +985,7 @@
                                  TopSitesSection(
                                      state = topSiteState,
                                      showHeader = showTopSitesHeader,
-@@ -265,7 +275,7 @@
+@@ -265,7 +329,7 @@
                                  )
                              }
  
@@ -690,7 +994,7 @@
                                  TrackersBlockedCard(
                                      trackersBlockedCount = trackersBlockedCount,
                                      onPrivacyReportTapped = interactor::onPrivacyReportTapped,
-@@ -276,16 +286,16 @@
+@@ -276,16 +340,16 @@
                                  )
                              }
  
@@ -710,7 +1014,7 @@
                                  RecentTabsSection(
                                      interactor = interactor,
                                      recentTabs = recentTabs,
-@@ -323,21 +333,21 @@
+@@ -323,21 +387,21 @@
                                  }
                              }
  
@@ -764,7 +1068,7 @@
  import org.mozilla.fenix.wallpapers.Wallpaper
  
  /**
-@@ -70,21 +68,27 @@
+@@ -70,21 +68,46 @@
      }
  }
  
@@ -802,10 +1106,29 @@
 +    val glass =
 +        org.mozilla.fenix.folio.folioPageGlass(
 +            look,
-+            androidx.compose.ui.graphics.Color(space.color),
++            org.mozilla.fenix.folio.folioSpaceColor(space),
 +            org.mozilla.fenix.folio.folioDark(),
 +        )
-+    Box(modifier = Modifier.fillMaxSize().folioGlass(glass).testTag(HomepageTestTag.HOMEPAGE_EDGE_TO_EDGE_GRADIENT))
++    // Landscape: Android stretches a portrait phone wallpaper across the wide screen (soft, blown up). Blur it behind the
++    // window there instead, so it reads as a deliberate frosted backdrop; portrait shows it sharp as before.
++    val wide = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
++    val view = androidx.compose.ui.platform.LocalView.current
++    androidx.compose.runtime.DisposableEffect(wide) {
++        val w = (view.context as? android.app.Activity)?.window
++        if (w != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
++            w.attributes = w.attributes.apply { blurBehindRadius = if (wide) (40 * view.resources.displayMetrics.density).toInt() else 0 }
++            if (wide) w.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
++            else w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
++        }
++        onDispose {
++            if (w != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
++                w.clearFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
++                w.attributes = w.attributes.apply { blurBehindRadius = 0 }
++            }
++        }
++    }
++    val shown = glass
++    Box(modifier = Modifier.fillMaxSize().folioGlass(shown).testTag(HomepageTestTag.HOMEPAGE_EDGE_TO_EDGE_GRADIENT))
  }
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ui/WordmarkAndLogo.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/home/ui/WordmarkAndLogo.kt
@@ -841,12 +1164,24 @@
  
  /**
   * The Firefox logo followed by the Firefox wordmark.
-@@ -44,12 +56,13 @@
+@@ -44,12 +56,42 @@
      wordmarkTextColor: Color?,
      modifier: Modifier = Modifier,
  ) {
 -    Row(
 +    // Folio: the F with the clock and date under it, like desktop Folio's new tab (2026-12-17, Sammy: "just use the F").
++    val ink = wordmarkTextColor ?: androidx.compose.material3.MaterialTheme.colorScheme.onSurface
++    val ntCtx = androidx.compose.ui.platform.LocalContext.current
++    remember { org.mozilla.fenix.folio.FolioNewTab.load(ntCtx) }
++    val nt by org.mozilla.fenix.folio.FolioNewTab.look.collectAsState()
++    // Landscape: the F beside the clock, so the short screen still fits the kind line under them (2026-12-18)
++    if (androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
++        Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
++            FolioNewTabLogo(nt)
++            if (nt.clock) Column(Modifier.padding(start = 12.dp)) { FolioClock(ink, compact = true) }
++        }
++        return
++    }
 +    Column(
          modifier = modifier,
 -        verticalAlignment = Alignment.CenterVertically,
@@ -854,12 +1189,29 @@
      ) {
 -        Logo()
 -        Wordmark(wordmarkTextColor)
-+        Row(verticalAlignment = Alignment.CenterVertically) { Logo() }
-+        FolioClock(wordmarkTextColor ?: androidx.compose.material3.MaterialTheme.colorScheme.onSurface)
++        Row(verticalAlignment = Alignment.CenterVertically) { FolioNewTabLogo(nt) }
++        if (nt.clock) FolioClock(ink)
++    }
++}
++
++/** Desktop's logo choice: Folio's F, your picture (or its shape in the F's wallpaper colour: Match wallpaper), or nothing. */
++@Composable
++private fun FolioNewTabLogo(nt: org.mozilla.fenix.folio.FolioNewTabLook) {
++    val c = androidx.compose.ui.platform.LocalContext.current
++    when (nt.logo) {
++        "none" -> {}
++        "image" -> {
++            val bmp = remember(nt.logoStamp) { org.mozilla.fenix.folio.FolioNewTab.logoBitmap(c) }
++            if (bmp == null) Logo() else Image(
++                bitmap = bmp, contentDescription = null, modifier = Modifier.height(LOGO_HEIGHT),
++                colorFilter = if (nt.logoMatch) ColorFilter.tint(androidx.compose.material3.MaterialTheme.colorScheme.primary) else null,
++            )
++        }
++        else -> Logo()
      }
  }
  
-@@ -66,6 +79,8 @@
+@@ -66,6 +108,8 @@
                  .padding(end = LOGO_PADDING),
          painter = painterResource(getAttr(R.attr.fenixWordmarkLogo)),
          contentDescription = null,
@@ -868,7 +1220,7 @@
      )
  }
  
-@@ -77,9 +92,45 @@
+@@ -77,9 +121,45 @@
                      testTagsAsResourceId = true
                      testTag = HOMEPAGE_WORDMARK_TEXT
                  }
@@ -882,7 +1234,7 @@
 +
 +/** Folio's clock: big thin time (24h or 12h, as the phone is set) and the date, updated on the minute. */
 +@Composable
-+private fun FolioClock(color: Color) {
++private fun FolioClock(color: Color, compact: Boolean = false) {
 +    val context = androidx.compose.ui.platform.LocalContext.current
 +    var now by remember { mutableStateOf(System.currentTimeMillis()) }
 +    LaunchedEffect(Unit) {
@@ -904,9 +1256,9 @@
 +    Text(
 +        text = time,
 +        color = color,
-+        fontSize = 64.sp,
++        fontSize = if (compact) 52.sp else 64.sp,
 +        fontWeight = FontWeight.Light,
-+        modifier = Modifier.padding(top = 18.dp),
++        modifier = if (compact) Modifier else Modifier.padding(top = 18.dp),
 +    )
 +    Text(
 +        text = date,
@@ -914,80 +1266,6 @@
 +        fontSize = 16.sp,
 +    )
 +}
---- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
-+++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/HomeActivity.kt
-@@ -605,6 +605,54 @@
-         }
- 
-         setContentView(binding.root)
-+        // Folio: see-through like desktop. On the new tab page the window shows the phone's own wallpaper behind it; every
-+        // other screen gets the theme's normal background (settings pages have none of their own).
-+        val look = org.mozilla.fenix.folio.FolioLooks.load(this)
-+        navHost.navController.addOnDestinationChangedListener { nav, destination, _ ->
-+            if (destination is androidx.navigation.FloatingWindow) return@addOnDestinationChangedListener
-+            org.mozilla.fenix.folio.FolioPlace.destination.value = destination.id
-+            org.mozilla.fenix.folio.FolioSidebarState.open.value = false // a link from another app opens under it
-+            org.mozilla.fenix.folio.FolioSettingsState.arrivedAt(nav.currentBackStackEntry?.id)
-+            if (look.seeThrough) {
-+                val glass = destination.id == R.id.homeFragment || destination.id == R.id.startupFragment
-+                val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowBackground))
-+                val normal = attrs.getDrawable(0)
-+                attrs.recycle()
-+                if (glass) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
-+                else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
-+                window.setBackgroundDrawable(
-+                    if (glass) android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT) else normal,
-+                )
-+            }
-+        }
-+        // Folio: desktop's sidebar, settings and tour, over every screen. They live beside the content view, not in it:
-+        // that one is pushed down by the status bar on some screens, which left Settings sitting too low over websites.
-+        (window.decorView as android.view.ViewGroup).addView(
-+            androidx.compose.ui.platform.ComposeView(this).apply {
-+                id = View.generateViewId() // never the id of the layer before a restart
-+                // When this screen restarts (private mode, light/dark) Android gives the same outer window to the new one
-+                // and only clears the content view out of it. A layer left in there composes twice and crashes.
-+                val layer = this
-+                lifecycle.addObserver(
-+                    object : androidx.lifecycle.DefaultLifecycleObserver {
-+                        override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
-+                            (layer.parent as? android.view.ViewGroup)?.removeView(layer)
-+                        }
-+                    },
-+                )
-+                setContent {
-+                    org.mozilla.fenix.theme.FirefoxTheme {
-+                        org.mozilla.fenix.folio.FolioSidebarHost(this@HomeActivity)
-+                        org.mozilla.fenix.folio.FolioSettingsHost(this@HomeActivity) // desktop's settings page
-+                        org.mozilla.fenix.folio.FolioWelcomeHost(this@HomeActivity) // desktop's tour, first launch only
-+                    }
-+                }
-+            },
-+            android.widget.FrameLayout.LayoutParams(
-+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-+            ),
-+        )
-         ProfilerMarkers.addListenerForOnGlobalLayout(components.core.engine, this, binding.root)
- 
-         privateNotificationObserver =
-@@ -858,6 +906,8 @@
-     @CallSuper
-     override fun onResume() {
-         super.onResume()
-+        if (!browsingModeManager.mode.isPrivate) org.mozilla.fenix.folio.FolioUpdated.check(this)
-+        org.mozilla.fenix.folio.FolioPages.update(this) // a new wallpaper, or see-through turned on or off
- 
-         // Diagnostic breadcrumb for "Display already aquired" crash:
-         // https://github.com/mozilla-mobile/android-components/issues/7960
-@@ -1072,6 +1122,7 @@
- 
-     /** Handles intents received when the activity is open. */
-     final override fun onNewIntent(intent: Intent) {
-+        org.mozilla.fenix.folio.FolioSettingsState.open.value = false // a link from another app must not open behind Settings
-         super.onNewIntent(intent)
-         handleNewIntent(intent)
-         startupPathProvider.onIntentReceived(intent)
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/iconpicker/AppIconRepository.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/iconpicker/AppIconRepository.kt
 @@ -35,38 +35,7 @@
@@ -1176,6 +1454,59 @@
      }
  
      companion object {
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/snackbar/FenixSnackbarDelegate.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/snackbar/FenixSnackbarDelegate.kt
+@@ -169,6 +169,8 @@
+         withDismissAction: Boolean,
+         listener: ((v: View) -> Unit)?,
+     ) {
++        // Folio: copies are announced by Folio's own notice (FolioToast, desktop's look), not a snackbar
++        if (text.contains("copied to clipboard", ignoreCase = true)) return
+         val state =
+             makeSnackbarState(
+                 snackBarParentView = snackBarParentView,
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/snackbar/SnackbarBinding.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/snackbar/SnackbarBinding.kt
+@@ -270,10 +270,7 @@
+                     }
+ 
+                     SnackbarState.CopyLinkToClipboard -> {
+-                        snackbarDelegate.show(
+-                            text = R.string.toast_copy_link_to_clipboard,
+-                            duration = Snackbar.LENGTH_SHORT,
+-                        )
++                        // Folio: FolioToast says it (clipboard listener in HomeActivity)
+ 
+                         appStore.dispatch(SnackbarAction.SnackbarShown)
+                     }
+@@ -300,14 +297,8 @@
+                     }
+ 
+                     is SnackbarState.DownloadInProgress -> {
+-                        snackbarDelegate.show(
+-                            text = context.getString(R.string.download_in_progress_snackbar),
+-                            duration = context.components.settings.getSnackbarTimeout(hasAction = true).value.toInt(),
+-                            action = context.getString(R.string.download_in_progress_snackbar_action_details),
+-                        ) {
+-                            navController.navigate(BrowserFragmentDirections.actionGlobalDownloadsFragment())
+-                        }
+-
++                        // Folio: no grey "Download in progress" bar; the sidebar's ring shows it and a toast says when
++                        // it is done, like desktop (2026-12-18)
+                         appStore.dispatch(SnackbarAction.SnackbarShown)
+                     }
+ 
+@@ -388,9 +379,7 @@
+                     }
+ 
+                     is SnackbarState.URLCopiedToClipboard -> {
+-                        snackbarDelegate.show(
+-                            text = context.getString(R.string.browser_toolbar_url_copied_to_clipboard_snackbar)
+-                        )
++                        // Folio: FolioToast says it (clipboard listener in HomeActivity)
+                         appStore.dispatch(SnackbarAction.SnackbarShown)
+                     }
+ 
 --- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/tabstray/ui/tabstray/TabsTray.kt
 +++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/tabstray/ui/tabstray/TabsTray.kt
 @@ -208,6 +208,15 @@
@@ -1393,6 +1724,29 @@
          android:selectable="false"
          app:iconSpaceReserved="false"
          android:layout="@layout/preference_category_no_icon_style">
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-hdpi/ic_logo_wordmark_normal.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-hdpi/ic_logo_wordmark_normal.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-hdpi/ic_logo_wordmark_private.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-hdpi/ic_logo_wordmark_private.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-mdpi/ic_logo_wordmark_normal.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-mdpi/ic_logo_wordmark_normal.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-mdpi/ic_logo_wordmark_private.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-mdpi/ic_logo_wordmark_private.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-nodpi/ic_wordmark_logo.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-nodpi/ic_wordmark_logo.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-nodpi/ic_wordmark_text_normal.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-nodpi/ic_wordmark_text_normal.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-nodpi/ic_wordmark_text_private.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-nodpi/ic_wordmark_text_private.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-xhdpi/ic_logo_wordmark_normal.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-xhdpi/ic_logo_wordmark_normal.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-xhdpi/ic_logo_wordmark_private.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-xhdpi/ic_logo_wordmark_private.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-xxhdpi/ic_logo_wordmark_normal.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-xxhdpi/ic_logo_wordmark_normal.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-xxhdpi/ic_logo_wordmark_private.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-xxhdpi/ic_logo_wordmark_private.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-xxxhdpi/ic_logo_wordmark_normal.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-xxxhdpi/ic_logo_wordmark_normal.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/drawable-xxxhdpi/ic_logo_wordmark_private.webp and b/mobile/android/fenix/app/src/nightly/res/drawable-xxxhdpi/ic_logo_wordmark_private.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-hdpi/ic_launcher_round.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-hdpi/ic_launcher_round.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-hdpi/ic_launcher.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-hdpi/ic_launcher.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-mdpi/ic_launcher_round.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-mdpi/ic_launcher_round.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-mdpi/ic_launcher.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-mdpi/ic_launcher.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-xhdpi/ic_launcher_round.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-xhdpi/ic_launcher_round.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-xhdpi/ic_launcher.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-xhdpi/ic_launcher.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-xxhdpi/ic_launcher_round.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-xxhdpi/ic_launcher_round.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-xxhdpi/ic_launcher.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-xxhdpi/ic_launcher.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-xxxhdpi/ic_launcher_round.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-xxxhdpi/ic_launcher_round.webp differ
+Binary files a/mobile/android/fenix/app/src/nightly/res/mipmap-xxxhdpi/ic_launcher.webp and b/mobile/android/fenix/app/src/nightly/res/mipmap-xxxhdpi/ic_launcher.webp differ
 --- a/mobile/android/fenix/app/src/nightly/res/values/colors.xml
 +++ b/mobile/android/fenix/app/src/nightly/res/values/colors.xml
 @@ -3,5 +3,9 @@
